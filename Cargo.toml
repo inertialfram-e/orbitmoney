@@ -1,0 +1,10 @@
+[package]
+name = "orbitmoney"
+version = "0.1.0"
+edition = "2021"
+description = "Open-source, self-hosted personal finance, subscription radar, and bill negotiation hub built in zero-dependency Rust + SQLite"
+license = "MIT"
+
+# Zero external crate dependencies: compiles completely offline in ~1.5s,
+# links only against system libsqlite3, and embeds the entire web UI.
+[dependencies]

@@ -1,0 +1,22 @@
+services:
+  orbitmoney:
+    build: .
+    container_name: orbitmoney
+    ports:
+      - "8080:8080"
+    volumes:
+      - orbitmoney_data:/data
+    environment:
+      - ORBITMONEY_HOST=0.0.0.0
+      - ORBITMONEY_PORT=8080
+      - ORBITMONEY_DB=/data/orbitmoney.db
+      # Set to false to start with a completely empty database
+      - ORBITMONEY_SEED_DEMO=true
+      # Optional Plaid BYO credentials (or configure in Settings UI)
+      # - PLAID_ENV=sandbox
+      # - PLAID_CLIENT_ID=
+      # - PLAID_SECRET=
+    restart: unless-stopped
+
+volumes:
+  orbitmoney_data:
