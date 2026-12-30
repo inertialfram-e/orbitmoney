@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a bug, crash, or incorrect transaction/subscription calculation in OrbitMoney.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve OrbitMoney! Please do **not** attach real bank statements or sensitive account numbers—anonymize sample rows before posting.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `cargo run --release`
+        2. Import anonymized CSV snippet...
+        3. Navigate to Subscriptions & Bills...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OrbitMoney version / commit
+      placeholder: v0.1.0 / commit sha
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: How are you running OrbitMoney?
+      options:
+        - Native binary (`cargo run`)
+        - Docker / Docker Compose
+        - Other
+    validations:
+      required: true

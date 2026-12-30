@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test, release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite development headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit & invariant tests
+        run: cargo test --verbose
+      - name: Build release binary
+        run: cargo build --release
+
+  frontend:
+    name: Frontend (JS syntax)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JavaScript syntax
+        run: |
+          node --check static/app.js
+          node --check static/charts.js
+
+  docker:
+    name: Docker (build & healthcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t orbitmoney:ci .
+      - name: Smoke-test container health endpoint
+        run: |
+          docker run -d --name orbitmoney-ci -p 127.0.0.1:8080:8080 orbitmoney:ci
+          trap 'docker rm -f orbitmoney-ci || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8080/api/health | grep -q '"status":"ok"'; then
+              echo "Health check passed!"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs orbitmoney-ci
+          exit 1
+
+  formal-verification:
+    name: Formal Verification (Lean 4 & TLA+)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Lean 4 (elan)
+        run: |
+          TOOLCHAIN="$(tr -d '[:space:]' < proofs/lean-toolchain)"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Install TLA+ TLC (tla2tools.jar v1.8.0)
+        run: |
+          curl -fsSL --create-dirs -o "$HOME/.local/share/tla/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Run static checks, Lean 4 proofs & TLA+ TLC model checking
+        run: ./scripts/formal-check.sh

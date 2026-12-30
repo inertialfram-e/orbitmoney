@@ -24,7 +24,9 @@ extern "C" {
     fn sqlite3_exec(
         db: *mut Sqlite3,
         sql: *const c_char,
-        callback: Option<extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
+        callback: Option<
+            extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
+        >,
         arg: *mut c_void,
         errmsg: *mut *mut c_char,
     ) -> c_int;
@@ -196,8 +198,14 @@ impl Db {
             let msg = if raw.is_null() {
                 format!("sqlite3_open failed with code {}", rc)
             } else {
-                let err = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)).to_string_lossy().into_owned() };
-                unsafe { sqlite3_close(raw); }
+                let err = unsafe {
+                    CStr::from_ptr(sqlite3_errmsg(raw))
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                unsafe {
+                    sqlite3_close(raw);
+                }
                 err
             };
             return Err(msg);
@@ -222,13 +230,16 @@ impl Db {
     pub fn execute_batch(&self, sql: &str) -> Result<(), String> {
         let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
         let mut errmsg: *mut c_char = ptr::null_mut();
-        let rc = unsafe { sqlite3_exec(self.raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg) };
+        let rc =
+            unsafe { sqlite3_exec(self.raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg) };
         if rc != SQLITE_OK {
             let msg = if errmsg.is_null() {
                 self.last_error()
             } else {
                 let s = unsafe { CStr::from_ptr(errmsg).to_string_lossy().into_owned() };
-                unsafe { sqlite3_free(errmsg as *mut c_void); }
+                unsafe {
+                    sqlite3_free(errmsg as *mut c_void);
+                }
                 s
             };
             return Err(msg);
@@ -239,11 +250,14 @@ impl Db {
     fn prepare_and_bind(&self, sql: &str, params: &[Val]) -> Result<*mut Sqlite3Stmt, String> {
         let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
         let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_prepare_v2(self.raw, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut())
-        };
+        let rc =
+            unsafe { sqlite3_prepare_v2(self.raw, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
         if rc != SQLITE_OK {
-            return Err(format!("SQL prepare error ({}): {}", self.last_error(), sql));
+            return Err(format!(
+                "SQL prepare error ({}): {}",
+                self.last_error(),
+                sql
+            ));
         }
         for (i, val) in params.iter().enumerate() {
             let idx = (i + 1) as c_int;
@@ -262,7 +276,9 @@ impl Db {
                 }
             };
             if brc != SQLITE_OK {
-                unsafe { sqlite3_finalize(stmt); }
+                unsafe {
+                    sqlite3_finalize(stmt);
+                }
                 return Err(format!("SQL bind error: {}", self.last_error()));
             }
         }
@@ -273,9 +289,15 @@ impl Db {
         let stmt = self.prepare_and_bind(sql, params)?;
         let rc = unsafe { sqlite3_step(stmt) };
         let changes = unsafe { sqlite3_changes(self.raw) } as usize;
-        unsafe { sqlite3_finalize(stmt); }
+        unsafe {
+            sqlite3_finalize(stmt);
+        }
         if rc != SQLITE_DONE && rc != SQLITE_ROW {
-            return Err(format!("SQL execute error ({}): {}", self.last_error(), sql));
+            return Err(format!(
+                "SQL execute error ({}): {}",
+                self.last_error(),
+                sql
+            ));
         }
         Ok(changes)
     }
@@ -295,12 +317,16 @@ impl Db {
                 }
                 SQLITE_DONE => break,
                 _ => {
-                    unsafe { sqlite3_finalize(stmt); }
+                    unsafe {
+                        sqlite3_finalize(stmt);
+                    }
                     return Err(format!("SQL query error ({}): {}", self.last_error(), sql));
                 }
             }
         }
-        unsafe { sqlite3_finalize(stmt); }
+        unsafe {
+            sqlite3_finalize(stmt);
+        }
         Ok(results)
     }
 
@@ -309,6 +335,10 @@ impl Db {
         F: FnMut(&Row) -> T,
     {
         let mut rows = self.query_map(sql, params, f)?;
-        Ok(if rows.is_empty() { None } else { Some(rows.remove(0)) })
+        Ok(if rows.is_empty() {
+            None
+        } else {
+            Some(rows.remove(0))
+        })
     }
 }

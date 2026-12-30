@@ -374,7 +374,9 @@ pub fn match_provider_slug(merchant: &str) -> Option<String> {
     for (needle, slug) in mappings {
         if m.contains(needle) {
             // Avoid matching "max" inside "tj maxx" or "carmax"
-            if needle == "max" && (m.contains("maxx") || m.contains("carmax") || m.contains("office")) {
+            if needle == "max"
+                && (m.contains("maxx") || m.contains("carmax") || m.contains("office"))
+            {
                 continue;
             }
             return Some(slug.to_string());

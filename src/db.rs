@@ -47,7 +47,7 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<Db, String> {
 
         CREATE TABLE IF NOT EXISTS recurring_items (
             id TEXT PRIMARY KEY,
-            merchant TEXT NOT NULL UNIQUE,
+            merchant TEXT NOT NULL,
             category TEXT NOT NULL,
             cadence TEXT NOT NULL,
             avg_amount_cents INTEGER NOT NULL,
@@ -64,7 +64,8 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<Db, String> {
             saved_annual_cents INTEGER NOT NULL DEFAULT 0,
             provider_slug TEXT,
             is_income INTEGER NOT NULL DEFAULT 0,
-            duplicate_group TEXT
+            duplicate_group TEXT,
+            UNIQUE(merchant, is_income)
         );
 
         CREATE TABLE IF NOT EXISTS budgets (
@@ -179,9 +180,13 @@ pub fn tx_fingerprint(
 }
 
 pub fn get_setting(db: &Db, key: &str) -> Option<String> {
-    db.query_one("SELECT value FROM settings WHERE key = ?1", &[Val::from(key)], |r| r.get_str(0))
-        .ok()
-        .flatten()
+    db.query_one(
+        "SELECT value FROM settings WHERE key = ?1",
+        &[Val::from(key)],
+        |r| r.get_str(0),
+    )
+    .ok()
+    .flatten()
 }
 
 pub fn set_setting(db: &Db, key: &str, value: &str) -> Result<(), String> {
@@ -219,11 +224,46 @@ pub fn seed_demo_data(db: &Db) -> Result<(), String> {
     let loan_id = "acc-loan-01";
 
     let accounts = [
-        (checking_id, "Everyday Checking", "Chase", "checking", 482_500_i64, Some("4821")),
-        (savings_id, "High-Yield Savings", "Ally Bank", "savings", 1_845_000_i64, Some("9014")),
-        (card_id, "Sapphire Preferred", "Chase", "credit", -142_850_i64, Some("3309")),
-        (invest_id, "Index Portfolio & IRA", "Vanguard", "investment", 6_420_000_i64, Some("7742")),
-        (loan_id, "Auto Loan (3.9% APR)", "Credit Union", "loan", -1_180_000_i64, Some("1105")),
+        (
+            checking_id,
+            "Everyday Checking",
+            "Chase",
+            "checking",
+            482_500_i64,
+            Some("4821"),
+        ),
+        (
+            savings_id,
+            "High-Yield Savings",
+            "Ally Bank",
+            "savings",
+            1_845_000_i64,
+            Some("9014"),
+        ),
+        (
+            card_id,
+            "Sapphire Preferred",
+            "Chase",
+            "credit",
+            -142_850_i64,
+            Some("3309"),
+        ),
+        (
+            invest_id,
+            "Index Portfolio & IRA",
+            "Vanguard",
+            "investment",
+            6_420_000_i64,
+            Some("7742"),
+        ),
+        (
+            loan_id,
+            "Auto Loan (3.9% APR)",
+            "Credit Union",
+            "loan",
+            -1_180_000_i64,
+            Some("1105"),
+        ),
     ];
 
     for (id, name, inst, atype, bal, mask) in accounts {
@@ -248,7 +288,14 @@ pub fn seed_demo_data(db: &Db) -> Result<(), String> {
         Date::new(base.year, base.month, d).unwrap()
     };
 
-    let insert_tx = |acc: &str, d: Date, merchant: &str, raw: &str, amt: i64, cat: &str, salt: &str| -> Result<(), String> {
+    let insert_tx = |acc: &str,
+                     d: Date,
+                     merchant: &str,
+                     raw: &str,
+                     amt: i64,
+                     cat: &str,
+                     salt: &str|
+     -> Result<(), String> {
         if d > now {
             return Ok(());
         }
@@ -275,37 +322,181 @@ pub fn seed_demo_data(db: &Db) -> Result<(), String> {
 
     for m_ago in (0..=5).rev() {
         // Bi-monthly paychecks
-        insert_tx(checking_id, make_date(m_ago, 1), "Acme Corp Payroll", "ACH CREDIT ACME CORP PAYROLL PPD", 345_000, "Income", "pay1")?;
-        insert_tx(checking_id, make_date(m_ago, 15), "Acme Corp Payroll", "ACH CREDIT ACME CORP PAYROLL PPD", 345_000, "Income", "pay2")?;
+        insert_tx(
+            checking_id,
+            make_date(m_ago, 1),
+            "Acme Corp Payroll",
+            "ACH CREDIT ACME CORP PAYROLL PPD",
+            345_000,
+            "Income",
+            "pay1",
+        )?;
+        insert_tx(
+            checking_id,
+            make_date(m_ago, 15),
+            "Acme Corp Payroll",
+            "ACH CREDIT ACME CORP PAYROLL PPD",
+            345_000,
+            "Income",
+            "pay2",
+        )?;
 
         // Housing & fixed bills
-        insert_tx(checking_id, make_date(m_ago, 2), "Avalon Apartments", "ACH DEBIT AVALON BAY RENT", -215_000, "Housing", "rent")?;
-        insert_tx(checking_id, make_date(m_ago, 18), "Credit Union Auto Loan", "AUTOPAY CU AUTO LOAN #1105", -38_500, "Transport & Travel", "auto")?;
-        insert_tx(checking_id, make_date(m_ago, 20), "GEICO Auto Insurance", "GEICO *AUTO INS 800-841-3000", -14_200, "Insurance", "ins")?;
-        insert_tx(checking_id, make_date(m_ago, 22), "City Power & Light", "CITY POWER UTIL BILLPAY", -(11_200 + (m_ago as i64 % 3) * 850), "Bills & Utilities", "power")?;
+        insert_tx(
+            checking_id,
+            make_date(m_ago, 2),
+            "Avalon Apartments",
+            "ACH DEBIT AVALON BAY RENT",
+            -215_000,
+            "Housing",
+            "rent",
+        )?;
+        insert_tx(
+            checking_id,
+            make_date(m_ago, 18),
+            "Credit Union Auto Loan",
+            "AUTOPAY CU AUTO LOAN #1105",
+            -38_500,
+            "Transport & Travel",
+            "auto",
+        )?;
+        insert_tx(
+            checking_id,
+            make_date(m_ago, 20),
+            "GEICO Auto Insurance",
+            "GEICO *AUTO INS 800-841-3000",
+            -14_200,
+            "Insurance",
+            "ins",
+        )?;
+        insert_tx(
+            checking_id,
+            make_date(m_ago, 22),
+            "City Power & Light",
+            "CITY POWER UTIL BILLPAY",
+            -(11_200 + (m_ago as i64 % 3) * 850),
+            "Bills & Utilities",
+            "power",
+        )?;
 
         // Price hikes!
         let xfinity_amt = if m_ago <= 1 { -9_499 } else { -7_999 };
-        insert_tx(card_id, make_date(m_ago, 6), "Comcast Xfinity", "COMCAST CALIFORNIA XFINITY", xfinity_amt, "Bills & Utilities", "isp")?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 6),
+            "Comcast Xfinity",
+            "COMCAST CALIFORNIA XFINITY",
+            xfinity_amt,
+            "Bills & Utilities",
+            "isp",
+        )?;
 
         let netflix_amt = if m_ago == 0 { -1_799 } else { -1_549 };
-        insert_tx(card_id, make_date(m_ago, 9), "Netflix", "NETFLIX.COM LOS GATOS CA", netflix_amt, "Subscriptions", "nflx")?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 9),
+            "Netflix",
+            "NETFLIX.COM LOS GATOS CA",
+            netflix_amt,
+            "Subscriptions",
+            "nflx",
+        )?;
 
         let spotify_amt = if m_ago <= 1 { -1_199 } else { -1_099 };
-        insert_tx(card_id, make_date(m_ago, 12), "Spotify", "SPOTIFY USA NEW YORK NY", spotify_amt, "Subscriptions", "spot")?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 12),
+            "Spotify",
+            "SPOTIFY USA NEW YORK NY",
+            spotify_amt,
+            "Subscriptions",
+            "spot",
+        )?;
 
         // Overlapping streaming & cloud storage
-        insert_tx(card_id, make_date(m_ago, 14), "Max", "HBO MAX SUBSCRIPTION", -1_699, "Subscriptions", "max")?;
-        insert_tx(card_id, make_date(m_ago, 16), "Hulu", "HULU 877-8244858 CA", -1_799, "Subscriptions", "hulu")?;
-        insert_tx(card_id, make_date(m_ago, 4), "Apple iCloud+", "APPLE.COM/BILL ICLOUD 2TB", -999, "Subscriptions", "icloud")?;
-        insert_tx(card_id, make_date(m_ago, 19), "Dropbox Plus", "DROPBOX*PLUS SAN FRANCISCO", -1_199, "Subscriptions", "dropbox")?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 14),
+            "Max",
+            "HBO MAX SUBSCRIPTION",
+            -1_699,
+            "Subscriptions",
+            "max",
+        )?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 16),
+            "Hulu",
+            "HULU 877-8244858 CA",
+            -1_799,
+            "Subscriptions",
+            "hulu",
+        )?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 4),
+            "Apple iCloud+",
+            "APPLE.COM/BILL ICLOUD 2TB",
+            -999,
+            "Subscriptions",
+            "icloud",
+        )?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 19),
+            "Dropbox Plus",
+            "DROPBOX*PLUS SAN FRANCISCO",
+            -1_199,
+            "Subscriptions",
+            "dropbox",
+        )?;
 
         // SaaS, gym, mobile, news
-        insert_tx(card_id, make_date(m_ago, 7), "ChatGPT Plus", "OPENAI *CHATGPT SUBSCR", -2_000, "Subscriptions", "openai")?;
-        insert_tx(card_id, make_date(m_ago, 11), "Adobe Creative Cloud", "ADOBE *CREATIVE CLOUD", -5_999, "Subscriptions", "adobe")?;
-        insert_tx(card_id, make_date(m_ago, 17), "Planet Fitness", "PLANET FITNESS CLUB #402", -2_499, "Health & Fitness", "gym")?;
-        insert_tx(card_id, make_date(m_ago, 24), "Verizon Wireless", "VZWRLSS*APOCC VISB", -8_500, "Bills & Utilities", "vzw")?;
-        insert_tx(card_id, make_date(m_ago, 26), "NYTimes Digital", "NYTIMES DIGITAL SUBS", -1_700, "Subscriptions", "nyt")?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 7),
+            "ChatGPT Plus",
+            "OPENAI *CHATGPT SUBSCR",
+            -2_000,
+            "Subscriptions",
+            "openai",
+        )?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 11),
+            "Adobe Creative Cloud",
+            "ADOBE *CREATIVE CLOUD",
+            -5_999,
+            "Subscriptions",
+            "adobe",
+        )?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 17),
+            "Planet Fitness",
+            "PLANET FITNESS CLUB #402",
+            -2_499,
+            "Health & Fitness",
+            "gym",
+        )?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 24),
+            "Verizon Wireless",
+            "VZWRLSS*APOCC VISB",
+            -8_500,
+            "Bills & Utilities",
+            "vzw",
+        )?;
+        insert_tx(
+            card_id,
+            make_date(m_ago, 26),
+            "NYTimes Digital",
+            "NYTIMES DIGITAL SUBS",
+            -1_700,
+            "Subscriptions",
+            "nyt",
+        )?;
 
         // Variable everyday spending
         let groceries = [
@@ -316,7 +507,15 @@ pub fn seed_demo_data(db: &Db) -> Result<(), String> {
         ];
         for (i, (d_num, m, raw, base)) in groceries.iter().enumerate() {
             let jitter = ((m_ago as i64 * 1731 + i as i64 * 911) % 3_600) - 1_800;
-            insert_tx(card_id, make_date(m_ago, *d_num), m, raw, base + jitter, "Groceries", &format!("gr{}", i))?;
+            insert_tx(
+                card_id,
+                make_date(m_ago, *d_num),
+                m,
+                raw,
+                base + jitter,
+                "Groceries",
+                &format!("gr{}", i),
+            )?;
         }
 
         let dining = [
@@ -329,19 +528,53 @@ pub fn seed_demo_data(db: &Db) -> Result<(), String> {
         ];
         for (idx, (d_num, m, raw, base)) in dining.iter().enumerate() {
             let jitter = ((m_ago as i64 * 1123 + idx as i64 * 577) % 1_200) - 600;
-            insert_tx(card_id, make_date(m_ago, *d_num), m, raw, base + jitter, "Dining", &format!("dn{}", idx))?;
+            insert_tx(
+                card_id,
+                make_date(m_ago, *d_num),
+                m,
+                raw,
+                base + jitter,
+                "Dining",
+                &format!("dn{}", idx),
+            )?;
         }
 
         let misc = [
-            (6, "Shell Oil", "SHELL OIL 57442910", -5_420_i64, "Transport & Travel"),
+            (
+                6,
+                "Shell Oil",
+                "SHELL OIL 57442910",
+                -5_420_i64,
+                "Transport & Travel",
+            ),
             (15, "Amazon", "AMZN MKTP US*2K9X18", -6_890_i64, "Shopping"),
             (21, "Target", "TARGET 00019284", -5_240_i64, "Shopping"),
-            (23, "Shell Oil", "SHELL OIL 57442910", -5_180_i64, "Transport & Travel"),
-            (26, "CVS Pharmacy", "CVS/PHARMACY #04129", -2_890_i64, "Health & Fitness"),
+            (
+                23,
+                "Shell Oil",
+                "SHELL OIL 57442910",
+                -5_180_i64,
+                "Transport & Travel",
+            ),
+            (
+                26,
+                "CVS Pharmacy",
+                "CVS/PHARMACY #04129",
+                -2_890_i64,
+                "Health & Fitness",
+            ),
         ];
         for (idx, (d_num, m, raw, base, cat)) in misc.iter().enumerate() {
             let jitter = ((m_ago as i64 * 1949 + idx as i64 * 733) % 2_400) - 1_200;
-            insert_tx(card_id, make_date(m_ago, *d_num), m, raw, base + jitter, cat, &format!("ms{}", idx))?;
+            insert_tx(
+                card_id,
+                make_date(m_ago, *d_num),
+                m,
+                raw,
+                base + jitter,
+                cat,
+                &format!("ms{}", idx),
+            )?;
         }
     }
 
@@ -375,9 +608,30 @@ pub fn seed_demo_data(db: &Db) -> Result<(), String> {
 
     // Savings goals
     let goals = [
-        ("Emergency Fund (6 Months)", 2_400_000_i64, 1_845_000_i64, Some("2027-06-01"), 50_000_i64, "#0d9488"),
-        ("Japan Autumn Trip", 450_000_i64, 295_000_i64, Some("2027-10-01"), 25_000_i64, "#d97706"),
-        ("Home Down Payment", 6_000_000_i64, 2_180_000_i64, Some("2029-01-01"), 120_000_i64, "#2563eb"),
+        (
+            "Emergency Fund (6 Months)",
+            2_400_000_i64,
+            1_845_000_i64,
+            Some("2027-06-01"),
+            50_000_i64,
+            "#0d9488",
+        ),
+        (
+            "Japan Autumn Trip",
+            450_000_i64,
+            295_000_i64,
+            Some("2027-10-01"),
+            25_000_i64,
+            "#d97706",
+        ),
+        (
+            "Home Down Payment",
+            6_000_000_i64,
+            2_180_000_i64,
+            Some("2029-01-01"),
+            120_000_i64,
+            "#2563eb",
+        ),
     ];
     for (name, target, curr, tdate, monthly, color) in goals {
         db.execute(

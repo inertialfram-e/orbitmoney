@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a new feature, bank import format, or provider cancellation guide.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: What personal-finance or subscription-tracking problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the feature, bank CSV/OFX format (anonymized), or provider details.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any existing tools or workarounds you have tried.

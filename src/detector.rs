@@ -6,15 +6,75 @@ use crate::models::{AlertItem, RecurringItem};
 use crate::sqlite::{Db, Val};
 use std::collections::BTreeMap;
 
+type GroupedTxMap = BTreeMap<(String, bool), Vec<(String, Date, i64, String)>>;
+
+/// Returns the annual billing multiplier matching `proofs/OrbitMoneyProofs/FinancialKernel.lean`.
+pub fn annual_multiplier(cadence: &str) -> i64 {
+    match cadence {
+        "weekly" => 52,
+        "biweekly" => 26,
+        "monthly" => 12,
+        "quarterly" => 4,
+        "annual" => 1,
+        _ => 12,
+    }
+}
+
+/// Computes clamped annual savings matching `computeSavedAnnual` in Lean 4:
+/// - `active` and `ignored` always carry `0` savings.
+/// - `canceled` defaults to the full non-negative annual cost, or clamps explicit savings to `[0, annual_cost]`.
+/// - `negotiated` clamps explicit savings to `[0, annual_cost]`, defaulting to `0`.
+pub fn compute_saved_annual(
+    annual_cost_cents: i64,
+    status: &str,
+    requested_saved: Option<i64>,
+) -> i64 {
+    let cap = annual_cost_cents.max(0);
+    match status {
+        "active" | "ignored" => 0,
+        "canceled" => requested_saved.map(|s| s.clamp(0, cap)).unwrap_or(cap),
+        "negotiated" => requested_saved.map(|s| s.clamp(0, cap)).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Computes the effective ongoing annual cost after status and logged savings.
+pub fn effective_annual_cost(annual_cost_cents: i64, status: &str, saved_annual_cents: i64) -> i64 {
+    match status {
+        "active" => annual_cost_cents.max(0),
+        "negotiated" => (annual_cost_cents - saved_annual_cents).max(0),
+        _ => 0,
+    }
+}
+
+/// Detects a genuine price hike (`>= $0.50` and `>= 3%`) for non-income recurring charges.
+/// Uses integer `i128` cross-multiplication to match `detectPriceHike` in Lean 4 without rounding error.
+pub fn detect_price_hike_cents(is_income: bool, last_amt: i64, prev_amt: i64) -> i64 {
+    if is_income || prev_amt <= 0 {
+        return 0;
+    }
+    let diff = last_amt.saturating_sub(prev_amt);
+    if diff >= 50 && (diff as i128) * 100 >= (prev_amt as i128) * 3 {
+        diff
+    } else {
+        0
+    }
+}
+
 /// Analyzes transaction history to automatically detect recurring subscriptions,
 /// utility bills, paychecks, price hikes, and overlapping/duplicate subscriptions.
 pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
-    // Preserve any user-managed status & saved amounts by merchant name
-    let existing_meta: BTreeMap<String, (String, String, i64)> = db
+    // Preserve any user-managed status & saved amounts by composite (merchant, is_income) key
+    let existing_meta: BTreeMap<(String, bool), (String, String, i64)> = db
         .query_map(
-            "SELECT merchant, id, status, saved_annual_cents FROM recurring_items",
+            "SELECT merchant, is_income, id, status, saved_annual_cents FROM recurring_items",
             &[],
-            |r| (r.get_str(0), (r.get_str(1), r.get_str(2), r.get_i64(3))),
+            |r| {
+                (
+                    (r.get_str(0), r.get_bool(1)),
+                    (r.get_str(2), r.get_str(3), r.get_i64(4)),
+                )
+            },
         )?
         .into_iter()
         .collect();
@@ -22,23 +82,30 @@ pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
     let txs = db.query_map(
         "SELECT id, date, merchant, amount_cents, category FROM transactions ORDER BY date ASC",
         &[],
-        |r| (r.get_str(0), r.get_str(1), r.get_str(2), r.get_i64(3), r.get_str(4)),
+        |r| {
+            (
+                r.get_str(0),
+                r.get_str(1),
+                r.get_str(2),
+                r.get_i64(3),
+                r.get_str(4),
+            )
+        },
     )?;
 
     // Group by (merchant, is_income)
-    let mut grouped: BTreeMap<(String, bool), Vec<(String, Date, i64, String)>> = BTreeMap::new();
+    let mut grouped: GroupedTxMap = BTreeMap::new();
     for (id, date_s, merchant, amt, cat) in txs {
         if let Some(d) = Date::parse_ymd(&date_s) {
             let is_income = amt > 0;
-            grouped
-                .entry((merchant, is_income))
-                .or_default()
-                .push((id, d, amt.abs(), cat));
+            grouped.entry((merchant, is_income)).or_default().push((
+                id,
+                d,
+                amt.saturating_abs(),
+                cat,
+            ));
         }
     }
-
-    // Clear auto-flag on transactions before re-linking
-    db.execute("UPDATE transactions SET is_recurring = 0, recurring_id = NULL", &[])?;
 
     let mut detected_items: Vec<(RecurringItem, Vec<String>)> = Vec::new();
     let today = Date::today_utc();
@@ -64,21 +131,21 @@ pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
         let median_gap = intervals[intervals.len() / 2];
 
         // Classify cadence
-        let (cadence, cycle_days, annual_mult): (&str, i64, f64) = if (6..=8).contains(&median_gap) {
-            ("weekly", 7, 52.0)
+        let (cadence, cycle_days): (&str, i64) = if (6..=8).contains(&median_gap) {
+            ("weekly", 7)
         } else if (12..=17).contains(&median_gap) {
-            ("biweekly", 14, 26.0)
+            ("biweekly", 14)
         } else if (25..=36).contains(&median_gap) {
-            ("monthly", 30, 12.0)
+            ("monthly", 30)
         } else if (80..=100).contains(&median_gap) {
-            ("quarterly", 91, 4.0)
+            ("quarterly", 91)
         } else if (350..=380).contains(&median_gap) {
-            ("annual", 365, 1.0)
+            ("annual", 365)
         } else {
             continue;
         };
 
-        // Check interval consistency (skip sporadic variable stores like Trader Joe's/Starbucks unless amounts are steady)
+        // Check interval consistency (skip sporadic variable stores unless amounts are steady)
         let matching_gaps = intervals
             .iter()
             .filter(|&&g| (g - cycle_days).abs() <= (cycle_days / 4).max(3))
@@ -86,18 +153,23 @@ pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
         let cadence_ratio = matching_gaps as f64 / intervals.len() as f64;
 
         let amounts: Vec<i64> = entries.iter().map(|e| e.2).collect();
-        let avg_amt = amounts.iter().sum::<i64>() / amounts.len() as i64;
+        let sum_amt: i128 = amounts.iter().map(|&a| a as i128).sum();
+        let avg_amt = (sum_amt / amounts.len() as i128) as i64;
         if avg_amt == 0 {
             continue;
         }
         let max_amt = *amounts.iter().max().unwrap();
         let min_amt = *amounts.iter().min().unwrap();
-        let spread = (max_amt - min_amt) as f64 / avg_amt as f64;
+        let spread = (max_amt as i128 - min_amt as i128) as f64 / avg_amt as f64;
 
         // Require either high cadence consistency AND reasonable amount stability,
         // or a known subscription/bill provider/category.
         let last_cat = entries.last().unwrap().3.clone();
-        let known_provider = match_provider_slug(&merchant);
+        let known_provider = if is_income {
+            None
+        } else {
+            match_provider_slug(&merchant)
+        };
         let is_bill_cat = matches!(
             last_cat.as_str(),
             "Subscriptions" | "Bills & Utilities" | "Housing" | "Insurance" | "Income"
@@ -121,16 +193,15 @@ pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
         let last_amt = last_entry.2;
         let last_date = last_entry.1;
 
-        // Detect price hike by comparing latest charge to earlier baseline (median of prior charges)
+        // Detect price hike by comparing latest charge to earlier baseline
         let mut prev_amt: Option<i64> = None;
         let mut hike_cents: i64 = 0;
         let mut hike_pct: f64 = 0.0;
         if !is_income && entries.len() >= 2 {
-            // Find the earliest distinct baseline if there was a recent jump
             let earlier: Vec<i64> = entries[..entries.len() - 1].iter().map(|e| e.2).collect();
             let mut sorted_earlier = earlier.clone();
             sorted_earlier.sort();
-            let baseline = sorted_earlier[0]; // lowest prior baseline catches multi-month hikes
+            let baseline = sorted_earlier[0];
             let immediate_prev = earlier[earlier.len() - 1];
             let ref_prev = if last_amt == immediate_prev && last_amt > baseline {
                 baseline
@@ -138,16 +209,12 @@ pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
                 immediate_prev
             };
             prev_amt = Some(ref_prev);
-            let diff = last_amt - ref_prev;
-            let pct = if ref_prev > 0 {
-                (diff as f64 / ref_prev as f64) * 100.0
-            } else {
-                0.0
-            };
-            // Flag genuine price hikes (>= $0.50 AND >= 3% increase) for fixed subscriptions/bills
-            if diff >= 50 && pct >= 3.0 && spread < 0.45 {
-                hike_cents = diff;
-                hike_pct = pct;
+            if spread < 0.45 {
+                let detected_hike = detect_price_hike_cents(is_income, last_amt, ref_prev);
+                if detected_hike > 0 {
+                    hike_cents = detected_hike;
+                    hike_pct = (detected_hike as f64 / ref_prev as f64) * 100.0;
+                }
             }
         }
 
@@ -159,15 +226,24 @@ pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
             guard += 1;
         }
 
-        let annual_cost = ((last_amt as f64) * annual_mult).round() as i64;
-        let confidence = (0.55 + 0.35 * cadence_ratio + if spread < 0.08 { 0.1 } else { 0.0 }).min(0.99);
+        let annual_cost = last_amt.saturating_mul(annual_multiplier(cadence));
+        let confidence =
+            (0.55 + 0.35 * cadence_ratio + if spread < 0.08 { 0.1 } else { 0.0 }).min(0.99);
 
-        let (id, status, saved_annual) = match existing_meta.get(&merchant) {
-            Some((eid, st, saved)) => (eid.clone(), st.clone(), *saved),
+        let (id, status, saved_annual) = match existing_meta.get(&(merchant.clone(), is_income)) {
+            Some((eid, st, saved)) => (
+                eid.clone(),
+                st.clone(),
+                compute_saved_annual(annual_cost, st, Some(*saved)),
+            ),
             None => (new_id("rec"), "active".to_string(), 0),
         };
 
-        let dup_group = detect_duplicate_group(&merchant);
+        let dup_group = if is_income {
+            None
+        } else {
+            detect_duplicate_group(&merchant)
+        };
 
         let item = RecurringItem {
             id,
@@ -195,63 +271,84 @@ pub fn run_recurring_detection(db: &Db) -> Result<usize, String> {
         detected_items.push((item, tx_ids));
     }
 
-    // Only keep duplicate_group when >= 2 active items share the same overlap group
+    // Only keep duplicate_group when >= 2 active non-income items share the same overlap group
     let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (item, _) in &detected_items {
-        if item.status == "active" {
+        if !item.is_income && item.status == "active" {
             if let Some(g) = &item.duplicate_group {
                 *group_counts.entry(g.clone()).or_insert(0) += 1;
             }
         }
     }
 
-    db.execute("DELETE FROM recurring_items", &[])?;
-    for (mut item, tx_ids) in detected_items {
-        if let Some(g) = &item.duplicate_group {
-            if group_counts.get(g).copied().unwrap_or(0) < 2 {
-                item.duplicate_group = None;
+    // Atomic rewrite inside BEGIN IMMEDIATE ... COMMIT so recurring links are never orphaned
+    db.execute_batch("BEGIN IMMEDIATE;")?;
+    let write_res: Result<usize, String> = (|| {
+        db.execute(
+            "UPDATE transactions SET is_recurring = 0, recurring_id = NULL",
+            &[],
+        )?;
+        db.execute("DELETE FROM recurring_items", &[])?;
+        for (mut item, tx_ids) in detected_items {
+            if let Some(g) = &item.duplicate_group {
+                if group_counts.get(g).copied().unwrap_or(0) < 2 {
+                    item.duplicate_group = None;
+                }
+            }
+            db.execute(
+                "INSERT INTO recurring_items
+                 (id, merchant, category, cadence, avg_amount_cents, last_amount_cents, prev_amount_cents,
+                  price_hike_cents, price_hike_pct, last_date, next_expected_date, annual_cost_cents,
+                  confidence, occurrences, status, saved_annual_cents, provider_slug, is_income, duplicate_group)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                &[
+                    Val::from(&item.id),
+                    Val::from(&item.merchant),
+                    Val::from(&item.category),
+                    Val::from(&item.cadence),
+                    Val::from(item.avg_amount_cents),
+                    Val::from(item.last_amount_cents),
+                    Val::from(item.prev_amount_cents),
+                    Val::from(item.price_hike_cents),
+                    Val::from(item.price_hike_pct),
+                    Val::from(&item.last_date),
+                    Val::from(&item.next_expected_date),
+                    Val::from(item.annual_cost_cents),
+                    Val::from(item.confidence),
+                    Val::from(item.occurrences),
+                    Val::from(&item.status),
+                    Val::from(item.saved_annual_cents),
+                    Val::from(item.provider_slug.clone()),
+                    Val::from(item.is_income),
+                    Val::from(item.duplicate_group.clone()),
+                ],
+            )?;
+            for tid in tx_ids {
+                db.execute(
+                    "UPDATE transactions SET is_recurring = 1, recurring_id = ?1 WHERE id = ?2",
+                    &[Val::from(&item.id), Val::from(tid)],
+                )?;
             }
         }
-        db.execute(
-            "INSERT INTO recurring_items
-             (id, merchant, category, cadence, avg_amount_cents, last_amount_cents, prev_amount_cents,
-              price_hike_cents, price_hike_pct, last_date, next_expected_date, annual_cost_cents,
-              confidence, occurrences, status, saved_annual_cents, provider_slug, is_income, duplicate_group)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-            &[
-                Val::from(&item.id),
-                Val::from(&item.merchant),
-                Val::from(&item.category),
-                Val::from(&item.cadence),
-                Val::from(item.avg_amount_cents),
-                Val::from(item.last_amount_cents),
-                Val::from(item.prev_amount_cents),
-                Val::from(item.price_hike_cents),
-                Val::from(item.price_hike_pct),
-                Val::from(&item.last_date),
-                Val::from(&item.next_expected_date),
-                Val::from(item.annual_cost_cents),
-                Val::from(item.confidence),
-                Val::from(item.occurrences),
-                Val::from(&item.status),
-                Val::from(item.saved_annual_cents),
-                Val::from(item.provider_slug.clone()),
-                Val::from(item.is_income),
-                Val::from(item.duplicate_group.clone()),
-            ],
-        )?;
-        for tid in tx_ids {
-            db.execute(
-                "UPDATE transactions SET is_recurring = 1, recurring_id = ?1 WHERE id = ?2",
-                &[Val::from(&item.id), Val::from(tid)],
-            )?;
+
+        let count = db
+            .query_one("SELECT COUNT(*) FROM recurring_items", &[], |r| {
+                r.get_i64(0)
+            })?
+            .unwrap_or(0) as usize;
+        Ok(count)
+    })();
+
+    match write_res {
+        Ok(count) => {
+            db.execute_batch("COMMIT;")?;
+            Ok(count)
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(e)
         }
     }
-
-    let count = db
-        .query_one("SELECT COUNT(*) FROM recurring_items", &[], |r| r.get_i64(0))?
-        .unwrap_or(0) as usize;
-    Ok(count)
 }
 
 fn advance_date(d: Date, cadence: &str) -> Date {
@@ -267,9 +364,17 @@ fn advance_date(d: Date, cadence: &str) -> Date {
 
 fn detect_duplicate_group(merchant: &str) -> Option<String> {
     let m = merchant.to_lowercase();
-    if ["netflix", "hulu", "max", "disney", "peacock", "paramount", "apple tv"]
-        .iter()
-        .any(|k| m.contains(k))
+    if [
+        "netflix",
+        "hulu",
+        "max",
+        "disney",
+        "peacock",
+        "paramount",
+        "apple tv",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
     {
         return Some("Video Streaming".into());
     }
@@ -297,7 +402,9 @@ pub fn compute_alerts(db: &Db, recurring: &[RecurringItem]) -> Vec<AlertItem> {
     // 1. Price hike alerts
     for item in recurring {
         if item.status == "active" && !item.is_income && item.price_hike_cents > 0 {
-            let prev = item.prev_amount_cents.unwrap_or(item.last_amount_cents - item.price_hike_cents);
+            let prev = item
+                .prev_amount_cents
+                .unwrap_or(item.last_amount_cents - item.price_hike_cents);
             alerts.push(AlertItem {
                 id: format!("hike-{}", item.id),
                 kind: "price_hike".into(),
@@ -358,7 +465,16 @@ pub fn compute_alerts(db: &Db, recurring: &[RecurringItem]) -> Vec<AlertItem> {
              WHERE t.date >= ?1 AND t.amount_cents <= -15000 AND t.is_recurring = 0
              ORDER BY ABS(t.amount_cents) DESC LIMIT 3",
             &[Val::from(cutoff)],
-            |r| (r.get_str(0), r.get_str(1), r.get_str(2), r.get_i64(3), r.get_str(4), r.get_f64(5)),
+            |r| {
+                (
+                    r.get_str(0),
+                    r.get_str(1),
+                    r.get_str(2),
+                    r.get_i64(3),
+                    r.get_str(4),
+                    r.get_f64(5),
+                )
+            },
         )
         .unwrap_or_default();
 
@@ -412,7 +528,10 @@ pub fn compute_alerts(db: &Db, recurring: &[RecurringItem]) -> Vec<AlertItem> {
             id: "low-balance".into(),
             kind: "low_balance".into(),
             severity: "high".into(),
-            title: format!("Checking balance below ${:.0} threshold", threshold as f64 / 100.0),
+            title: format!(
+                "Checking balance below ${:.0} threshold",
+                threshold as f64 / 100.0
+            ),
             detail: format!(
                 "Current checking total is ${:.2}. Check your Bills Calendar for upcoming charges.",
                 checking_total as f64 / 100.0
