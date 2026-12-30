@@ -6,10 +6,79 @@ use crate::json::Json;
 use crate::sqlite::{Db, Val};
 use std::process::Command;
 
+/// Validates that a URL is a well-formed public `https://` endpoint (no control chars,
+/// localhost, loopback, link-local, or RFC1918 private addresses) to prevent SSRF.
+pub fn validate_https_public_url(raw: &str) -> Result<(), String> {
+    if !raw.starts_with("https://") {
+        return Err("URL must use https://".into());
+    }
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+    {
+        return Err("URL contains invalid whitespace or control characters".into());
+    }
+    let after_scheme = &raw["https://".len()..];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err("URL host cannot be empty".into());
+    }
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "::1"
+        || lower == "::"
+        || lower == "0:0:0:0:0:0:0:1"
+    {
+        return Err("Private or loopback host is not allowed".into());
+    }
+    let octets: Vec<&str> = lower.split('.').collect();
+    if octets.len() == 4 && octets.iter().all(|o| o.parse::<u8>().is_ok()) {
+        let a: u8 = octets[0].parse().unwrap();
+        let b: u8 = octets[1].parse().unwrap();
+        if a == 0
+            || a == 10
+            || a == 127
+            || (a == 169 && b == 254)
+            || (a == 192 && b == 168)
+            || (a == 172 && (16..=31).contains(&b))
+        {
+            return Err("Private, loopback, or link-local IP address is not allowed".into());
+        }
+    }
+    Ok(())
+}
+
 /// Executes an HTTPS request via system `curl` without shell interpolation.
-fn curl_request(method: &str, url: &str, body: Option<&str>, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
+fn curl_request(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> Result<(u16, String), String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "--max-time", "20", "-w", "\n%{http_code}", "-X", method]);
+    cmd.args([
+        "-sS",
+        "--proto",
+        "=https",
+        "--max-time",
+        "20",
+        "-w",
+        "\n%{http_code}",
+        "-X",
+        method,
+    ]);
     for (k, v) in headers {
         cmd.arg("-H").arg(format!("{}: {}", k, v));
     }
@@ -26,9 +95,7 @@ fn curl_request(method: &str, url: &str, body: Option<&str>, headers: &[(&str, &
         return Err(format!("Network request failed: {}", stderr.trim()));
     }
     let full = String::from_utf8_lossy(&output.stdout).into_owned();
-    let (resp_body, code_str) = full
-        .rsplit_once('\n')
-        .unwrap_or((full.as_str(), "0"));
+    let (resp_body, code_str) = full.rsplit_once('\n').unwrap_or((full.as_str(), "0"));
     let status = code_str.trim().parse::<u16>().unwrap_or(0);
     Ok((status, resp_body.to_string()))
 }
@@ -43,11 +110,11 @@ pub fn claim_simplefin_token(db: &Db, setup_token: &str) -> Result<String, Strin
     let decoded = base64_decode(token)?;
     let claim_url = String::from_utf8(decoded)
         .map_err(|_| "Decoded SimpleFIN setup token is not valid UTF-8.".to_string())?;
-    if !claim_url.starts_with("https://") {
-        return Err("Decoded SimpleFIN claim URL must use https://".into());
-    }
+    let claim_url = claim_url.trim();
+    validate_https_public_url(claim_url)
+        .map_err(|e| format!("Invalid SimpleFIN claim URL: {}", e))?;
 
-    let (status, access_url) = curl_request("POST", claim_url.trim(), Some(""), &[])?;
+    let (status, access_url) = curl_request("POST", claim_url, Some(""), &[])?;
     if !(200..300).contains(&status) {
         return Err(format!(
             "SimpleFIN claim returned HTTP {} ({}). Tokens are single-use.",
@@ -56,9 +123,8 @@ pub fn claim_simplefin_token(db: &Db, setup_token: &str) -> Result<String, Strin
         ));
     }
     let access_url = access_url.trim().to_string();
-    if !access_url.starts_with("https://") {
-        return Err("SimpleFIN returned an invalid Access URL.".into());
-    }
+    validate_https_public_url(&access_url)
+        .map_err(|e| format!("SimpleFIN returned an invalid Access URL: {}", e))?;
     set_setting(db, "simplefin_access_url", &access_url)?;
     Ok("SimpleFIN Bridge connected! Ready to sync accounts & transactions.".into())
 }
@@ -68,12 +134,21 @@ pub fn run_simplefin_sync(db: &Db) -> Result<Json, String> {
     let access_url = get_setting(db, "simplefin_access_url")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "SimpleFIN is not configured. Claim a Setup Token first.".to_string())?;
+    validate_https_public_url(&access_url)
+        .map_err(|e| format!("Stored SimpleFIN Access URL rejected: {}", e))?;
 
     let start_epoch = (Date::today_utc().add_days(-90).to_epoch_days()) * 86_400;
-    let endpoint = format!("{}/accounts?start-date={}", access_url.trim_end_matches('/'), start_epoch);
+    let endpoint = format!(
+        "{}/accounts?start-date={}",
+        access_url.trim_end_matches('/'),
+        start_epoch
+    );
     let (status, body) = curl_request("GET", &endpoint, None, &[("Accept", "application/json")])?;
     if !(200..300).contains(&status) {
-        return Err(format!("SimpleFIN sync failed with HTTP {}: {}", status, body));
+        return Err(format!(
+            "SimpleFIN sync failed with HTTP {}: {}",
+            status, body
+        ));
     }
 
     let parsed = Json::parse(&body)?;
@@ -208,7 +283,10 @@ pub fn test_plaid_connection(db: &Db) -> Result<Json, String> {
         ("language", Json::s("en")),
         ("country_codes", Json::arr(vec![Json::s("US")])),
         ("products", Json::arr(vec![Json::s("transactions")])),
-        ("user", Json::obj(vec![("client_user_id", Json::s("orbitmoney-local-user"))])),
+        (
+            "user",
+            Json::obj(vec![("client_user_id", Json::s("orbitmoney-local-user"))]),
+        ),
     ])
     .to_json_string();
 
@@ -231,7 +309,14 @@ pub fn test_plaid_connection(db: &Db) -> Result<Json, String> {
     Ok(Json::obj(vec![
         ("connected", Json::Bool(true)),
         ("env", Json::s(env_name)),
-        ("link_token_preview", Json::s(if link_token.len() > 16 { format!("{}...", &link_token[..16]) } else { link_token })),
+        (
+            "link_token_preview",
+            Json::s(if link_token.len() > 16 {
+                format!("{}...", &link_token[..16])
+            } else {
+                link_token
+            }),
+        ),
         ("checked_at", Json::s(now_ts)),
     ]))
 }

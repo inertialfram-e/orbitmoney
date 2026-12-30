@@ -2,9 +2,13 @@ use crate::cancel_hub::{generate_script, provider_directory};
 use crate::crypto::new_id;
 use crate::date::{days_in_month, month_short_name, Date};
 use crate::db::{clear_all_user_data, get_setting, seed_demo_data, set_setting, tx_fingerprint};
-use crate::detector::{compute_alerts, run_recurring_detection};
+use crate::detector::{
+    compute_alerts, compute_saved_annual, effective_annual_cost, run_recurring_detection,
+};
 use crate::http::{Request, Response};
-use crate::importer::{categorize_transaction, import_csv, import_ofx, normalize_merchant, reapply_rules};
+use crate::importer::{
+    categorize_transaction, import_csv, import_ofx, normalize_merchant, reapply_rules,
+};
 use crate::json::Json;
 use crate::models::{
     Account, Budget, CategoryRule, GenerateScriptRequest, RecurringItem, SavingsGoal, Transaction,
@@ -50,9 +54,10 @@ pub fn route_api(db_arc: &SharedDb, req: &Request) -> Response {
         ("GET", "/api/recurring") => handle_list_recurring(&db),
         ("POST", "/api/recurring/detect") => {
             let count = run_recurring_detection(&db)?;
-            Ok(Response::ok(Json::obj(vec![
-                ("detected_count", Json::Int(count as i64)),
-            ])))
+            Ok(Response::ok(Json::obj(vec![(
+                "detected_count",
+                Json::Int(count as i64),
+            )])))
         }
 
         ("GET", "/api/calendar") => handle_calendar(&db, req),
@@ -100,35 +105,35 @@ pub fn route_api(db_arc: &SharedDb, req: &Request) -> Response {
                 match method {
                     "PATCH" | "PUT" => handle_update_account(&db, id, req),
                     "DELETE" => handle_delete_by_id(&db, "accounts", id),
-                    _ => Ok(Response::not_found("Method not allowed")),
+                    _ => Ok(Response::method_not_allowed("Method not allowed")),
                 }
             } else if let Some(id) = path.strip_prefix("/api/transactions/") {
                 match method {
                     "PATCH" | "PUT" => handle_update_transaction(&db, id, req),
                     "DELETE" => handle_delete_by_id(&db, "transactions", id),
-                    _ => Ok(Response::not_found("Method not allowed")),
+                    _ => Ok(Response::method_not_allowed("Method not allowed")),
                 }
             } else if let Some(id) = path.strip_prefix("/api/recurring/") {
                 match method {
                     "PATCH" | "PUT" => handle_update_recurring(&db, id, req),
                     "DELETE" => handle_delete_by_id(&db, "recurring_items", id),
-                    _ => Ok(Response::not_found("Method not allowed")),
+                    _ => Ok(Response::method_not_allowed("Method not allowed")),
                 }
             } else if let Some(id) = path.strip_prefix("/api/budgets/") {
                 match method {
                     "DELETE" => handle_delete_by_id(&db, "budgets", id),
-                    _ => Ok(Response::not_found("Method not allowed")),
+                    _ => Ok(Response::method_not_allowed("Method not allowed")),
                 }
             } else if let Some(id) = path.strip_prefix("/api/rules/") {
                 match method {
                     "DELETE" => handle_delete_by_id(&db, "category_rules", id),
-                    _ => Ok(Response::not_found("Method not allowed")),
+                    _ => Ok(Response::method_not_allowed("Method not allowed")),
                 }
             } else if let Some(id) = path.strip_prefix("/api/goals/") {
                 match method {
                     "PATCH" | "PUT" => handle_update_goal(&db, id, req),
                     "DELETE" => handle_delete_by_id(&db, "savings_goals", id),
-                    _ => Ok(Response::not_found("Method not allowed")),
+                    _ => Ok(Response::method_not_allowed("Method not allowed")),
                 }
             } else {
                 Ok(Response::not_found("API endpoint not found"))
@@ -209,15 +214,15 @@ fn handle_dashboard(db: &Db, req: &Request) -> Result<Response, String> {
     let mut checking_cash_cents = 0i64;
     for a in &accounts {
         if a.balance_cents >= 0 {
-            assets_cents += a.balance_cents;
+            assets_cents = assets_cents.saturating_add(a.balance_cents);
         } else {
-            liabilities_cents += a.balance_cents.abs();
+            liabilities_cents = liabilities_cents.saturating_add(a.balance_cents.saturating_abs());
         }
         if a.account_type == "checking" {
-            checking_cash_cents += a.balance_cents;
+            checking_cash_cents = checking_cash_cents.saturating_add(a.balance_cents);
         }
     }
-    let net_worth_cents = assets_cents - liabilities_cents;
+    let net_worth_cents = assets_cents.saturating_sub(liabilities_cents);
 
     let like_ym = format!("{}%", target_ym);
     let month_income_cents = db
@@ -235,7 +240,11 @@ fn handle_dashboard(db: &Db, req: &Request) -> Result<Response, String> {
         )?
         .unwrap_or(0);
     let month_budget_total_cents = db
-        .query_one("SELECT COALESCE(SUM(monthly_limit_cents), 0) FROM budgets", &[], |r| r.get_i64(0))?
+        .query_one(
+            "SELECT COALESCE(SUM(monthly_limit_cents), 0) FROM budgets",
+            &[],
+            |r| r.get_i64(0),
+        )?
         .unwrap_or(0);
 
     // Category breakdown for current month
@@ -297,9 +306,15 @@ fn handle_dashboard(db: &Db, req: &Request) -> Result<Response, String> {
         .iter()
         .filter(|r| !r.is_income && (r.status == "active" || r.status == "negotiated"))
         .collect();
-    let annual_recurring_cents: i64 = active_bills.iter().map(|r| r.annual_cost_cents).sum();
+    let annual_recurring_cents: i64 = active_bills
+        .iter()
+        .map(|r| effective_annual_cost(r.annual_cost_cents, &r.status, r.saved_annual_cents))
+        .fold(0i64, i64::saturating_add);
     let monthly_recurring_cents = annual_recurring_cents / 12;
-    let total_saved_annual_cents: i64 = recurring.iter().map(|r| r.saved_annual_cents).sum();
+    let total_saved_annual_cents: i64 = recurring
+        .iter()
+        .map(|r| r.saved_annual_cents)
+        .fold(0i64, i64::saturating_add);
 
     let mut upcoming: Vec<&RecurringItem> = active_bills.clone();
     upcoming.sort_by(|a, b| a.next_expected_date.cmp(&b.next_expected_date));
@@ -331,12 +346,27 @@ fn handle_dashboard(db: &Db, req: &Request) -> Result<Response, String> {
         ("month_label", Json::s(month_label)),
         ("month_income_cents", Json::Int(month_income_cents)),
         ("month_spend_cents", Json::Int(month_spend_cents)),
-        ("month_net_cents", Json::Int(month_income_cents - month_spend_cents)),
-        ("month_budget_total_cents", Json::Int(month_budget_total_cents)),
-        ("active_subscriptions_count", Json::Int(active_bills.len() as i64)),
-        ("monthly_recurring_cents", Json::Int(monthly_recurring_cents)),
+        (
+            "month_net_cents",
+            Json::Int(month_income_cents - month_spend_cents),
+        ),
+        (
+            "month_budget_total_cents",
+            Json::Int(month_budget_total_cents),
+        ),
+        (
+            "active_subscriptions_count",
+            Json::Int(active_bills.len() as i64),
+        ),
+        (
+            "monthly_recurring_cents",
+            Json::Int(monthly_recurring_cents),
+        ),
         ("annual_recurring_cents", Json::Int(annual_recurring_cents)),
-        ("total_saved_annual_cents", Json::Int(total_saved_annual_cents)),
+        (
+            "total_saved_annual_cents",
+            Json::Int(total_saved_annual_cents),
+        ),
         ("alerts", Json::arr(alerts_json)),
         ("upcoming_bills", Json::arr(upcoming_json)),
         ("category_breakdown", Json::arr(cat_json)),
@@ -378,9 +408,16 @@ fn handle_list_accounts(db: &Db) -> Result<Response, String> {
 
 fn handle_create_account(db: &Db, req: &Request) -> Result<Response, String> {
     let body = req.json_body()?;
-    let name = body.get_str("name").filter(|s| !s.trim().is_empty()).ok_or("Account name is required")?;
-    let institution = body.get_str("institution").unwrap_or_else(|| "Manual".into());
-    let account_type = body.get_str("account_type").unwrap_or_else(|| "checking".into());
+    let name = body
+        .get_str("name")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Account name is required")?;
+    let institution = body
+        .get_str("institution")
+        .unwrap_or_else(|| "Manual".into());
+    let account_type = body
+        .get_str("account_type")
+        .unwrap_or_else(|| "checking".into());
     let balance_cents = body.get_i64("balance_cents").unwrap_or(0);
     let mask = body.get_str("mask").filter(|s| !s.trim().is_empty());
     let id = new_id("acc");
@@ -425,7 +462,11 @@ fn handle_update_account(db: &Db, id: &str, req: &Request) -> Result<Response, S
 fn handle_list_transactions(db: &Db, req: &Request) -> Result<Response, String> {
     let search = req.query_param("q").unwrap_or("").trim().to_lowercase();
     let category = req.query_param("category").unwrap_or("").trim().to_string();
-    let account_id = req.query_param("account_id").unwrap_or("").trim().to_string();
+    let account_id = req
+        .query_param("account_id")
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let limit = req
         .query_param("limit")
         .and_then(|s| s.parse::<i64>().ok())
@@ -460,7 +501,10 @@ fn handle_list_transactions(db: &Db, req: &Request) -> Result<Response, String> 
         vals.push(Val::from(account_id));
         idx += 1;
     }
-    sql.push_str(&format!(" ORDER BY t.date DESC, t.created_at DESC LIMIT ?{}", idx));
+    sql.push_str(&format!(
+        " ORDER BY t.date DESC, t.created_at DESC LIMIT ?{}",
+        idx
+    ));
     vals.push(Val::from(limit));
 
     let txs = db.query_map(&sql, &vals, map_tx_row)?;
@@ -492,7 +536,9 @@ fn handle_create_transaction(db: &Db, req: &Request) -> Result<Response, String>
         .and_then(|s| Date::parse_flexible(&s))
         .unwrap_or_else(Date::today_utc)
         .format_ymd();
-    let amount_cents = body.get_i64("amount_cents").ok_or("amount_cents is required")?;
+    let amount_cents = body
+        .get_i64("amount_cents")
+        .ok_or("amount_cents is required")?;
     let merchant = normalize_merchant(&raw_desc);
     let category = body
         .get_str("category")
@@ -558,7 +604,9 @@ fn handle_import(db: &Db, req: &Request, is_ofx: bool) -> Result<Response, Strin
     let account_id = match body.get_str("account_id").filter(|s| !s.trim().is_empty()) {
         Some(aid) => aid,
         None => {
-            if let Some(existing) = db.query_one("SELECT id FROM accounts LIMIT 1", &[], |r| r.get_str(0))? {
+            if let Some(existing) =
+                db.query_one("SELECT id FROM accounts LIMIT 1", &[], |r| r.get_str(0))?
+            {
                 existing
             } else {
                 let id = new_id("acc");
@@ -582,9 +630,26 @@ fn handle_import(db: &Db, req: &Request, is_ofx: bool) -> Result<Response, Strin
         ("imported_count", Json::Int(summary.imported_count as i64)),
         ("duplicate_count", Json::Int(summary.duplicate_count as i64)),
         ("skipped_count", Json::Int(summary.skipped_count as i64)),
-        ("detected_recurring_count", Json::Int(summary.detected_recurring_count as i64)),
-        ("errors", Json::arr(summary.errors.into_iter().map(Json::s).collect())),
+        (
+            "detected_recurring_count",
+            Json::Int(summary.detected_recurring_count as i64),
+        ),
+        (
+            "errors",
+            Json::arr(summary.errors.into_iter().map(Json::s).collect()),
+        ),
     ])))
+}
+
+/// Escapes a CSV text cell and neutralizes spreadsheet formula injection (OWASP CSV Injection).
+pub fn csv_escape_safe(s: &str) -> String {
+    let needs_prefix = matches!(s.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r'));
+    let safe = if needs_prefix {
+        format!("'{}", s)
+    } else {
+        s.to_string()
+    };
+    format!("\"{}\"", safe.replace('"', "\"\""))
 }
 
 fn handle_export_csv(db: &Db) -> Result<Response, String> {
@@ -608,23 +673,26 @@ fn handle_export_csv(db: &Db) -> Result<Response, String> {
     let mut out = String::from("Date,Account,Merchant,Category,Amount,Raw Description\n");
     for (d, acc, m, cat, amt, raw) in rows {
         let sign = if amt < 0 { "-" } else { "" };
-        let abs = amt.abs();
-        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let abs = amt.saturating_abs();
         out.push_str(&format!(
             "{},{},{},{},{}{}.{:02},{}\n",
             d,
-            esc(&acc),
-            esc(&m),
-            esc(&cat),
+            csv_escape_safe(&acc),
+            csv_escape_safe(&m),
+            csv_escape_safe(&cat),
             sign,
             abs / 100,
             abs % 100,
-            esc(&raw)
+            csv_escape_safe(&raw)
         ));
     }
 
-    Ok(Response::text(200, "text/csv; charset=utf-8", out)
-        .with_header("Content-Disposition", "attachment; filename=\"orbitmoney-transactions.csv\""))
+    Ok(
+        Response::text(200, "text/csv; charset=utf-8", out).with_header(
+            "Content-Disposition",
+            "attachment; filename=\"orbitmoney-transactions.csv\"",
+        ),
+    )
 }
 
 fn handle_list_recurring(db: &Db) -> Result<Response, String> {
@@ -632,16 +700,22 @@ fn handle_list_recurring(db: &Db) -> Result<Response, String> {
     let active_annual: i64 = items
         .iter()
         .filter(|i| !i.is_income && (i.status == "active" || i.status == "negotiated"))
-        .map(|i| i.annual_cost_cents)
-        .sum();
-    let total_saved: i64 = items.iter().map(|i| i.saved_annual_cents).sum();
+        .map(|i| effective_annual_cost(i.annual_cost_cents, &i.status, i.saved_annual_cents))
+        .fold(0i64, i64::saturating_add);
+    let total_saved: i64 = items
+        .iter()
+        .map(|i| i.saved_annual_cents)
+        .fold(0i64, i64::saturating_add);
     let hike_count = items
         .iter()
         .filter(|i| !i.is_income && i.status == "active" && i.price_hike_cents > 0)
         .count() as i64;
 
     Ok(Response::ok(Json::obj(vec![
-        ("items", Json::arr(items.into_iter().map(|i| i.to_json()).collect())),
+        (
+            "items",
+            Json::arr(items.into_iter().map(|i| i.to_json()).collect()),
+        ),
         ("annual_recurring_cents", Json::Int(active_annual)),
         ("monthly_recurring_cents", Json::Int(active_annual / 12)),
         ("total_saved_annual_cents", Json::Int(total_saved)),
@@ -652,30 +726,29 @@ fn handle_list_recurring(db: &Db) -> Result<Response, String> {
 fn handle_update_recurring(db: &Db, id: &str, req: &Request) -> Result<Response, String> {
     let body = req.json_body()?;
     let existing = db.query_one(
-        "SELECT annual_cost_cents, last_amount_cents, cadence FROM recurring_items WHERE id = ?1",
+        "SELECT annual_cost_cents, status FROM recurring_items WHERE id = ?1",
         &[Val::from(id)],
-        |r| (r.get_i64(0), r.get_i64(1), r.get_str(2)),
+        |r| (r.get_i64(0), r.get_str(1)),
     )?;
-    let (annual_cost, _last_amt, _cadence) = existing.ok_or("Recurring item not found")?;
+    let (annual_cost, current_status) = existing.ok_or("Recurring item not found")?;
 
     if let Some(status) = body.get_str("status") {
-        let saved = if let Some(explicit_saved) = body.get_i64("saved_annual_cents") {
-            explicit_saved
-        } else if status == "canceled" {
-            annual_cost
-        } else if status == "active" {
-            0
-        } else {
-            0
-        };
+        if !matches!(
+            status.as_str(),
+            "active" | "canceled" | "negotiated" | "ignored"
+        ) {
+            return Err("Invalid status. Must be active, canceled, negotiated, or ignored.".into());
+        }
+        let saved = compute_saved_annual(annual_cost, &status, body.get_i64("saved_annual_cents"));
         db.execute(
             "UPDATE recurring_items SET status = ?1, saved_annual_cents = ?2 WHERE id = ?3",
             &[Val::from(status), Val::from(saved), Val::from(id)],
         )?;
     } else if let Some(saved) = body.get_i64("saved_annual_cents") {
+        let clamped = compute_saved_annual(annual_cost, &current_status, Some(saved));
         db.execute(
             "UPDATE recurring_items SET saved_annual_cents = ?1 WHERE id = ?2",
-            &[Val::from(saved), Val::from(id)],
+            &[Val::from(clamped), Val::from(id)],
         )?;
     }
 
@@ -697,7 +770,8 @@ fn handle_calendar(db: &Db, req: &Request) -> Result<Response, String> {
         .map(|s| s.to_string())
         .unwrap_or_else(|| today.format_ym());
 
-    let first_day = Date::parse_ymd(&format!("{}-01", month_str)).unwrap_or(Date::new(today.year, today.month, 1).unwrap());
+    let first_day = Date::parse_ymd(&format!("{}-01", month_str))
+        .unwrap_or(Date::new(today.year, today.month, 1).unwrap());
     let dim = days_in_month(first_day.year, first_day.month);
     let last_day = Date::new(first_day.year, first_day.month, dim).unwrap();
 
@@ -722,7 +796,11 @@ fn handle_calendar(db: &Db, req: &Request) -> Result<Response, String> {
         let mut cursor = anchor;
         // Walk backwards if needed so we cover past/current month start
         let window_start = if first_day < today { first_day } else { today };
-        let window_end = if last_day > forecast_end { last_day } else { forecast_end };
+        let window_end = if last_day > forecast_end {
+            last_day
+        } else {
+            forecast_end
+        };
 
         let mut guard = 0;
         while cursor > window_start && guard < 40 {
@@ -756,10 +834,18 @@ fn handle_calendar(db: &Db, req: &Request) -> Result<Response, String> {
                 let entry = daily_deltas.entry(key).or_insert((0, Vec::new()));
                 if item.is_income {
                     entry.0 += item.last_amount_cents;
-                    entry.1.push(format!("+{} (${:.0})", item.merchant, item.last_amount_cents as f64 / 100.0));
+                    entry.1.push(format!(
+                        "+{} (${:.0})",
+                        item.merchant,
+                        item.last_amount_cents as f64 / 100.0
+                    ));
                 } else {
                     entry.0 -= item.last_amount_cents;
-                    entry.1.push(format!("-{} (${:.0})", item.merchant, item.last_amount_cents as f64 / 100.0));
+                    entry.1.push(format!(
+                        "-{} (${:.0})",
+                        item.merchant,
+                        item.last_amount_cents as f64 / 100.0
+                    ));
                 }
             }
             cursor = step_cadence(cursor, &item.cadence, 1);
@@ -799,7 +885,10 @@ fn handle_calendar(db: &Db, req: &Request) -> Result<Response, String> {
 
     Ok(Response::ok(Json::obj(vec![
         ("month", Json::s(month_str)),
-        ("month_label", Json::s(format!("{} {}", first_day.month_long(), first_day.year))),
+        (
+            "month_label",
+            Json::s(format!("{} {}", first_day.month_long(), first_day.year)),
+        ),
         ("days_in_month", Json::Int(dim as i64)),
         ("events", Json::arr(cal_events)),
         ("total_upcoming_bills_cents", Json::Int(total_bills)),
@@ -847,7 +936,9 @@ fn handle_generate_script(req: &Request) -> Result<Response, String> {
         .get_str("provider_name")
         .filter(|s| !s.trim().is_empty())
         .ok_or("provider_name is required")?;
-    let mode = body.get_str("mode").unwrap_or_else(|| "cancel_email".into());
+    let mode = body
+        .get_str("mode")
+        .unwrap_or_else(|| "cancel_email".into());
 
     let gen_req = GenerateScriptRequest {
         provider_name,
@@ -916,15 +1007,26 @@ fn handle_list_budgets(db: &Db, req: &Request) -> Result<Response, String> {
 
     Ok(Response::ok(Json::obj(vec![
         ("month", Json::s(ym)),
-        ("month_pace_pct", Json::Float((month_pace_pct * 10.0).round() / 10.0)),
-        ("budgets", Json::arr(budgets.into_iter().map(|b| b.to_json()).collect())),
+        (
+            "month_pace_pct",
+            Json::Float((month_pace_pct * 10.0).round() / 10.0),
+        ),
+        (
+            "budgets",
+            Json::arr(budgets.into_iter().map(|b| b.to_json()).collect()),
+        ),
     ])))
 }
 
 fn handle_upsert_budget(db: &Db, req: &Request) -> Result<Response, String> {
     let body = req.json_body()?;
-    let cat = body.get_str("category").filter(|s| !s.trim().is_empty()).ok_or("Category is required")?;
-    let limit = body.get_i64("monthly_limit_cents").ok_or("monthly_limit_cents is required")?;
+    let cat = body
+        .get_str("category")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Category is required")?;
+    let limit = body
+        .get_i64("monthly_limit_cents")
+        .ok_or("monthly_limit_cents is required")?;
     let id = new_id("bud");
     db.execute(
         "INSERT INTO budgets (id, category, monthly_limit_cents) VALUES (?1, ?2, ?3)
@@ -953,13 +1055,24 @@ fn handle_list_rules(db: &Db) -> Result<Response, String> {
 
 fn handle_create_rule(db: &Db, req: &Request) -> Result<Response, String> {
     let body = req.json_body()?;
-    let pattern = body.get_str("pattern").filter(|s| !s.trim().is_empty()).ok_or("Pattern is required")?;
-    let category = body.get_str("category").filter(|s| !s.trim().is_empty()).ok_or("Category is required")?;
+    let pattern = body
+        .get_str("pattern")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Pattern is required")?;
+    let category = body
+        .get_str("category")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Category is required")?;
     let priority = body.get_i64("priority").unwrap_or(10);
     let id = new_id("rule");
     db.execute(
         "INSERT INTO category_rules (id, pattern, category, priority) VALUES (?1, ?2, ?3, ?4)",
-        &[Val::from(&id), Val::from(&pattern), Val::from(&category), Val::from(priority)],
+        &[
+            Val::from(&id),
+            Val::from(&pattern),
+            Val::from(&category),
+            Val::from(priority),
+        ],
     )?;
     Ok(Response::created(Json::obj(vec![("id", Json::s(id))])))
 }
@@ -987,8 +1100,13 @@ fn handle_list_goals(db: &Db) -> Result<Response, String> {
 
 fn handle_create_goal(db: &Db, req: &Request) -> Result<Response, String> {
     let body = req.json_body()?;
-    let name = body.get_str("name").filter(|s| !s.trim().is_empty()).ok_or("Goal name is required")?;
-    let target = body.get_i64("target_cents").ok_or("target_cents is required")?;
+    let name = body
+        .get_str("name")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Goal name is required")?;
+    let target = body
+        .get_i64("target_cents")
+        .ok_or("target_cents is required")?;
     let current = body.get_i64("current_cents").unwrap_or(0);
     let monthly = body.get_i64("monthly_contribution_cents").unwrap_or(0);
     let target_date = body.get_str("target_date").filter(|s| !s.trim().is_empty());
@@ -1040,16 +1158,21 @@ fn update_current_networth_snapshot(db: &Db) -> Result<(), String> {
     let mut liab = 0i64;
     for a in accounts {
         if a.balance_cents >= 0 {
-            assets += a.balance_cents;
+            assets = assets.saturating_add(a.balance_cents);
         } else {
-            liab += a.balance_cents.abs();
+            liab = liab.saturating_add(a.balance_cents.saturating_abs());
         }
     }
     let ym = Date::today_utc().format_ym();
     db.execute(
         "INSERT OR REPLACE INTO networth_snapshots (month, assets_cents, liabilities_cents, net_worth_cents)
          VALUES (?1, ?2, ?3, ?4)",
-        &[Val::from(ym), Val::from(assets), Val::from(liab), Val::from(assets - liab)],
+        &[
+            Val::from(ym),
+            Val::from(assets),
+            Val::from(liab),
+            Val::from(assets.saturating_sub(liab)),
+        ],
     )?;
     Ok(())
 }
@@ -1077,7 +1200,10 @@ fn handle_networth_history(db: &Db) -> Result<Response, String> {
         })
         .collect();
 
-    Ok(Response::ok(Json::obj(vec![("history", Json::arr(history))])))
+    Ok(Response::ok(Json::obj(vec![(
+        "history",
+        Json::arr(history),
+    )])))
 }
 
 fn handle_get_sync_config(db: &Db) -> Result<Response, String> {
@@ -1095,10 +1221,16 @@ fn handle_get_sync_config(db: &Db) -> Result<Response, String> {
 
     Ok(Response::ok(Json::obj(vec![
         ("simplefin_configured", Json::Bool(sf_ok)),
-        ("simplefin_last_sync", Json::opt_str(get_setting(db, "simplefin_last_sync"))),
+        (
+            "simplefin_last_sync",
+            Json::opt_str(get_setting(db, "simplefin_last_sync")),
+        ),
         ("plaid_configured", Json::Bool(plaid_ok)),
         ("plaid_env", Json::s(plaid_env)),
-        ("plaid_last_sync", Json::opt_str(get_setting(db, "plaid_last_sync"))),
+        (
+            "plaid_last_sync",
+            Json::opt_str(get_setting(db, "plaid_last_sync")),
+        ),
         ("low_balance_threshold_cents", Json::Int(low_bal)),
     ])))
 }
@@ -1128,7 +1260,9 @@ fn handle_update_settings(db: &Db, req: &Request) -> Result<Response, String> {
 
 fn handle_simplefin_claim(db: &Db, req: &Request) -> Result<Response, String> {
     let body = req.json_body()?;
-    let token = body.get_str("setup_token").ok_or("setup_token is required")?;
+    let token = body
+        .get_str("setup_token")
+        .ok_or("setup_token is required")?;
     let msg = claim_simplefin_token(db, &token)?;
     Ok(Response::ok(Json::obj(vec![("message", Json::s(msg))])))
 }

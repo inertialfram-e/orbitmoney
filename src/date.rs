@@ -133,10 +133,16 @@ impl Date {
                 let a = parts[0].parse::<i32>().ok()?;
                 let b = parts[1].parse::<u32>().ok()?;
                 let c = parts[2].split_whitespace().next()?.parse::<i32>().ok()?;
-                if a > 1900 {
+                if a < 0 || c < 0 {
+                    return None;
+                }
+                if (1900..=9999).contains(&a) {
                     return Self::new(a, b, c as u32);
                 }
-                let year = if c < 100 { 2000 + c } else { c };
+                let year = if (0..=99).contains(&c) { 2000 + c } else { c };
+                if !(1900..=9999).contains(&year) {
+                    return None;
+                }
                 return Self::new(year, a as u32, b);
             }
         }

@@ -1,0 +1,6 @@
+name = "OrbitMoneyProofs"
+version = "0.1.0"
+defaultTargets = ["OrbitMoneyProofs"]
+
+[[lean_lib]]
+name = "OrbitMoneyProofs"

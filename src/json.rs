@@ -90,7 +90,9 @@ impl Json {
     }
 
     pub fn get_str(&self, key: &str) -> Option<String> {
-        self.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+        self.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
     }
 
     pub fn get_i64(&self, key: &str) -> Option<i64> {
@@ -118,7 +120,7 @@ impl Json {
                     let s = format!("{}", f);
                     out.push_str(&s);
                 } else {
-                    out.push_str("0");
+                    out.push('0');
                 }
             }
             Json::Str(s) => write_escaped_str(s, out),
@@ -151,6 +153,7 @@ impl Json {
         let mut p = Parser {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let val = p.parse_value()?;
         p.skip_ws();
@@ -187,9 +190,12 @@ fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -248,26 +254,57 @@ impl<'a> Parser<'a> {
                     return Err("Unterminated escape".into());
                 }
                 match self.bytes[self.pos] {
-                    b'"' => { out.push('"'); self.pos += 1; }
-                    b'\\' => { out.push('\\'); self.pos += 1; }
-                    b'/' => { out.push('/'); self.pos += 1; }
-                    b'b' => { out.push('\x08'); self.pos += 1; }
-                    b'f' => { out.push('\x0c'); self.pos += 1; }
-                    b'n' => { out.push('\n'); self.pos += 1; }
-                    b'r' => { out.push('\r'); self.pos += 1; }
-                    b't' => { out.push('\t'); self.pos += 1; }
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        self.pos += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        self.pos += 1;
+                    }
+                    b'b' => {
+                        out.push('\x08');
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        out.push('\x0c');
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        self.pos += 1;
+                    }
                     b'u' => {
                         self.pos += 1;
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
-                                }
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("Missing UTF-16 low surrogate".into());
                             }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("Invalid UTF-16 low surrogate".into());
+                            }
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "Invalid Unicode scalar value".to_string())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("Unpaired UTF-16 low surrogate".into());
                         } else if let Some(ch) = char::from_u32(code as u32) {
                             out.push(ch);
                         }
@@ -326,21 +363,32 @@ impl<'a> Parser<'a> {
         let slice = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
         if is_float {
             let f = slice.parse::<f64>().map_err(|e| e.to_string())?;
+            if !f.is_finite() {
+                return Err("Non-finite JSON number".into());
+            }
             Ok(Json::Float(f))
         } else if let Ok(n) = slice.parse::<i64>() {
             Ok(Json::Int(n))
         } else {
             let f = slice.parse::<f64>().map_err(|e| e.to_string())?;
+            if !f.is_finite() {
+                return Err("Non-finite JSON number".into());
+            }
             Ok(Json::Float(f))
         }
     }
 
     fn parse_array(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Array(items));
         }
         loop {
@@ -350,6 +398,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Array(items));
                 }
                 _ => return Err(format!("Expected ',' or ']' at {}", self.pos)),
@@ -358,11 +407,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Object(map));
         }
         loop {
@@ -380,6 +434,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Object(map));
                 }
                 _ => return Err(format!("Expected ',' or '}}' at {}", self.pos)),

@@ -103,17 +103,26 @@ impl RecurringItem {
             ("last_amount_cents", Json::Int(self.last_amount_cents)),
             ("prev_amount_cents", Json::opt_i64(self.prev_amount_cents)),
             ("price_hike_cents", Json::Int(self.price_hike_cents)),
-            ("price_hike_pct", Json::Float((self.price_hike_pct * 10.0).round() / 10.0)),
+            (
+                "price_hike_pct",
+                Json::Float((self.price_hike_pct * 10.0).round() / 10.0),
+            ),
             ("last_date", Json::s(&self.last_date)),
             ("next_expected_date", Json::s(&self.next_expected_date)),
             ("annual_cost_cents", Json::Int(self.annual_cost_cents)),
-            ("confidence", Json::Float((self.confidence * 100.0).round() / 100.0)),
+            (
+                "confidence",
+                Json::Float((self.confidence * 100.0).round() / 100.0),
+            ),
             ("occurrences", Json::Int(self.occurrences)),
             ("status", Json::s(&self.status)),
             ("saved_annual_cents", Json::Int(self.saved_annual_cents)),
             ("provider_slug", Json::opt_str(self.provider_slug.clone())),
             ("is_income", Json::Bool(self.is_income)),
-            ("duplicate_group", Json::opt_str(self.duplicate_group.clone())),
+            (
+                "duplicate_group",
+                Json::opt_str(self.duplicate_group.clone()),
+            ),
         ])
     }
 }
@@ -137,7 +146,10 @@ impl Budget {
             ("monthly_limit_cents", Json::Int(self.monthly_limit_cents)),
             ("spent_cents", Json::Int(self.spent_cents)),
             ("remaining_cents", Json::Int(self.remaining_cents)),
-            ("pct_used", Json::Float((self.pct_used * 10.0).round() / 10.0)),
+            (
+                "pct_used",
+                Json::Float((self.pct_used * 10.0).round() / 10.0),
+            ),
             ("pace_status", Json::s(&self.pace_status)),
         ])
     }
@@ -181,7 +193,10 @@ impl SavingsGoal {
             ("target_cents", Json::Int(self.target_cents)),
             ("current_cents", Json::Int(self.current_cents)),
             ("target_date", Json::opt_str(self.target_date.clone())),
-            ("monthly_contribution_cents", Json::Int(self.monthly_contribution_cents)),
+            (
+                "monthly_contribution_cents",
+                Json::Int(self.monthly_contribution_cents),
+            ),
             ("color", Json::s(&self.color)),
         ])
     }
@@ -241,8 +256,11 @@ impl ProviderGuide {
             ("difficulty", Json::s(&self.difficulty)),
             ("negotiable", Json::Bool(self.negotiable)),
             ("avg_savings_pct", Json::opt_i64(self.avg_savings_pct)),
-            ("steps", Json::arr(self.steps.iter().map(|s| Json::s(s)).collect())),
-            ("negotiation_tips", Json::arr(self.negotiation_tips.iter().map(|s| Json::s(s)).collect())),
+            ("steps", Json::arr(self.steps.iter().map(Json::s).collect())),
+            (
+                "negotiation_tips",
+                Json::arr(self.negotiation_tips.iter().map(Json::s).collect()),
+            ),
         ])
     }
 }
@@ -273,7 +291,10 @@ impl GeneratedScriptResponse {
             ("subject", Json::s(&self.subject)),
             ("body", Json::s(&self.body)),
             ("mailto_url", Json::opt_str(self.mailto_url.clone())),
-            ("checklist", Json::arr(self.checklist.iter().map(|s| Json::s(s)).collect())),
+            (
+                "checklist",
+                Json::arr(self.checklist.iter().map(Json::s).collect()),
+            ),
         ])
     }
 }

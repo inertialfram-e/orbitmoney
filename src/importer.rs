@@ -79,7 +79,7 @@ pub fn normalize_merchant(raw: &str) -> String {
         "DD *",
     ];
     for p in prefixes {
-        if s.to_uppercase().starts_with(p) {
+        if s.to_ascii_uppercase().starts_with(p) {
             s = s[p.len()..].trim().to_string();
         }
     }
@@ -110,7 +110,9 @@ pub fn normalize_merchant(raw: &str) -> String {
             .map(|w| {
                 let mut chars = w.chars();
                 match chars.next() {
-                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase()),
+                    Some(first) => {
+                        format!("{}{}", first.to_uppercase(), chars.as_str().to_lowercase())
+                    }
                     None => String::new(),
                 }
             })
@@ -151,7 +153,15 @@ pub fn reapply_rules(db: &Db) -> Result<usize, String> {
     let rows = db.query_map(
         "SELECT id, merchant, raw_description, amount_cents, category FROM transactions",
         &[],
-        |r| (r.get_str(0), r.get_str(1), r.get_str(2), r.get_i64(3), r.get_str(4)),
+        |r| {
+            (
+                r.get_str(0),
+                r.get_str(1),
+                r.get_str(2),
+                r.get_i64(3),
+                r.get_str(4),
+            )
+        },
     )?;
     let mut updated = 0usize;
     for (id, merchant, raw, amt, old_cat) in rows {
@@ -222,27 +232,74 @@ pub fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// Parses currency strings like "-$15.49", "($42.00)", "1,234.56" into cents.
+/// Parses currency strings like "-$15.49", "($42.00)", "1,234.56" into exact integer cents.
+/// Uses checked `i128` decimal parsing (no floating-point drift, rejects NaN/inf/exponent forms),
+/// rounding a 3rd fractional digit >= 5 half-up.
 pub fn parse_amount_cents(raw: &str) -> Option<i64> {
-    let mut s = raw.trim().to_string();
-    if s.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let mut negative = false;
-    if s.starts_with('(') && s.ends_with(')') {
-        negative = true;
-        s = s[1..s.len() - 1].to_string();
+    let (paren_neg, inner) =
+        if let Some(rest) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            (true, rest.trim())
+        } else {
+            (false, trimmed)
+        };
+    let cleaned = inner.replace(['$', ',', ' '], "");
+    if cleaned.is_empty() {
+        return None;
     }
-    s = s.replace(['$', ',', ' '], "");
-    if let Some(rest) = s.strip_prefix('-') {
-        negative = true;
-        s = rest.to_string();
-    } else if let Some(rest) = s.strip_prefix('+') {
-        s = rest.to_string();
+    let (sign_neg, unsigned) = if let Some(rest) = cleaned.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = cleaned.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, cleaned.as_str())
+    };
+    if paren_neg && sign_neg {
+        return None;
     }
-    let val = s.parse::<f64>().ok()?;
-    let cents = (val * 100.0).round() as i64;
-    Some(if negative { -cents.abs() } else { cents })
+    if unsigned.is_empty() || unsigned.starts_with(['+', '-']) {
+        return None;
+    }
+    let negative = paren_neg || sign_neg;
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (i, f)
+        }
+        None => (unsigned, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let mut dollars: i128 = 0;
+    for b in int_part.bytes() {
+        dollars = dollars.checked_mul(10)?.checked_add((b - b'0') as i128)?;
+    }
+
+    let fb = frac_part.as_bytes();
+    let d1 = fb.first().map(|b| (b - b'0') as i128).unwrap_or(0);
+    let d2 = fb.get(1).map(|b| (b - b'0') as i128).unwrap_or(0);
+    let round_up = fb.get(2).map(|b| *b >= b'5').unwrap_or(false);
+
+    let mut total_cents = dollars
+        .checked_mul(100)?
+        .checked_add(d1 * 10 + d2)?
+        .checked_add(if round_up { 1 } else { 0 })?;
+    if negative && total_cents != 0 {
+        total_cents = -total_cents;
+    }
+    i64::try_from(total_cents).ok()
 }
 
 pub fn import_csv(db: &Db, account_id: &str, content: &str) -> Result<ImportSummary, String> {
@@ -251,15 +308,22 @@ pub fn import_csv(db: &Db, account_id: &str, content: &str) -> Result<ImportSumm
         return Err("CSV must include a header row and at least one transaction row.".into());
     }
 
-    let headers: Vec<String> = rows[0].iter().map(|h| h.to_lowercase().trim().to_string()).collect();
+    let headers: Vec<String> = rows[0]
+        .iter()
+        .map(|h| h.to_lowercase().trim().to_string())
+        .collect();
     let find_col = |names: &[&str]| -> Option<usize> {
-        headers.iter().position(|h| names.iter().any(|n| h == n || h.contains(n)))
+        headers
+            .iter()
+            .position(|h| names.iter().any(|n| h == n || h.contains(n)))
     };
 
     let date_col = find_col(&["date", "posting date", "transaction date", "posted"])
         .ok_or_else(|| "Could not find a Date column in CSV headers.".to_string())?;
-    let desc_col = find_col(&["description", "merchant", "name", "payee", "memo"])
-        .ok_or_else(|| "Could not find a Description/Merchant column in CSV headers.".to_string())?;
+    let desc_col =
+        find_col(&["description", "merchant", "name", "payee", "memo"]).ok_or_else(|| {
+            "Could not find a Description/Merchant column in CSV headers.".to_string()
+        })?;
     let amount_col = find_col(&["amount", "value", "total"]);
     let debit_col = find_col(&["debit", "withdrawal", "outflow"]);
     let credit_col = find_col(&["credit", "deposit", "inflow"]);
@@ -328,7 +392,8 @@ pub fn import_csv(db: &Db, account_id: &str, content: &str) -> Result<ImportSumm
             .and_then(|c| r.get(c))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let category = csv_cat.unwrap_or_else(|| categorize_transaction(db, &merchant, raw_desc, amount_cents));
+        let category = csv_cat
+            .unwrap_or_else(|| categorize_transaction(db, &merchant, raw_desc, amount_cents));
         let fp = tx_fingerprint(account_id, &date, amount_cents, &merchant, raw_desc);
 
         let inserted = db.execute(
@@ -368,7 +433,7 @@ pub fn import_csv(db: &Db, account_id: &str, content: &str) -> Result<ImportSumm
 
 /// Parses OFX / QFX (both SGML 1.x and XML 2.x) <STMTTRN> transaction blocks.
 pub fn import_ofx(db: &Db, account_id: &str, content: &str) -> Result<ImportSummary, String> {
-    let upper = content.to_uppercase();
+    let upper = content.to_ascii_uppercase();
     let mut cursor = 0usize;
     let now_ts = Date::now_iso8601();
 
@@ -409,7 +474,8 @@ pub fn import_ofx(db: &Db, account_id: &str, content: &str) -> Result<ImportSumm
             }
         };
 
-        let raw_desc = if !name.is_empty() && !memo.is_empty() && !name.eq_ignore_ascii_case(&memo) {
+        let raw_desc = if !name.is_empty() && !memo.is_empty() && !name.eq_ignore_ascii_case(&memo)
+        {
             format!("{} {}", name, memo)
         } else if !name.is_empty() {
             name
@@ -423,7 +489,11 @@ pub fn import_ofx(db: &Db, account_id: &str, content: &str) -> Result<ImportSumm
 
         let merchant = normalize_merchant(&raw_desc);
         let category = categorize_transaction(db, &merchant, &raw_desc, amount_cents);
-        let salt = if fitid.is_empty() { raw_desc.as_str() } else { fitid.as_str() };
+        let salt = if fitid.is_empty() {
+            raw_desc.as_str()
+        } else {
+            fitid.as_str()
+        };
         let fp = tx_fingerprint(account_id, &date, amount_cents, &merchant, salt);
 
         let inserted = db.execute(
@@ -466,13 +536,11 @@ pub fn import_ofx(db: &Db, account_id: &str, content: &str) -> Result<ImportSumm
 }
 
 fn extract_ofx_tag(block: &str, tag: &str) -> Option<String> {
-    let upper = block.to_uppercase();
-    let open = format!("<{}>", tag.to_uppercase());
+    let upper = block.to_ascii_uppercase();
+    let open = format!("<{}>", tag.to_ascii_uppercase());
     let start = upper.find(&open)? + open.len();
     let rest = &block[start..];
-    let end = rest
-        .find(|c| c == '<' || c == '\r' || c == '\n')
-        .unwrap_or(rest.len());
+    let end = rest.find(['<', '\r', '\n']).unwrap_or(rest.len());
     let val = rest[..end].trim().to_string();
     if val.is_empty() {
         None

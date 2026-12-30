@@ -67,6 +67,14 @@ impl Response {
         Self::json(404, Json::obj(vec![("error", Json::s(msg))]))
     }
 
+    pub fn method_not_allowed(msg: impl Into<String>) -> Self {
+        Self::json(405, Json::obj(vec![("error", Json::s(msg))]))
+    }
+
+    pub fn payload_too_large(msg: impl Into<String>) -> Self {
+        Self::json(413, Json::obj(vec![("error", Json::s(msg))]))
+    }
+
     pub fn server_error(msg: impl Into<String>) -> Self {
         Self::json(500, Json::obj(vec![("error", Json::s(msg))]))
     }
@@ -110,6 +118,40 @@ where
     Ok(())
 }
 
+const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_HEADER_LINES: usize = 100;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+fn write_response(stream: &mut TcpStream, resp: &Response) -> std::io::Result<()> {
+    let reason = match resp.status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    };
+
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n",
+        resp.status,
+        reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    for (k, v) in &resp.headers {
+        head.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    head.push_str("\r\n");
+
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&resp.body)?;
+    stream.flush()?;
+    Ok(())
+}
+
 fn handle_connection<F>(mut stream: TcpStream, handler: &F) -> std::io::Result<()>
 where
     F: Fn(Request) -> Response,
@@ -122,7 +164,10 @@ where
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(());
     }
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    if request_line.len() > 8 * 1024 {
+        return write_response(&mut stream, &Response::bad_request("Request line too long"));
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return Ok(());
     }
@@ -148,22 +193,43 @@ where
     }
 
     let mut headers = HashMap::new();
+    let mut header_lines = 0usize;
+    let mut header_bytes = 0usize;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        header_lines += 1;
+        header_bytes += n;
+        if header_lines > MAX_HEADER_LINES || header_bytes > MAX_HEADER_BYTES {
+            return write_response(&mut stream, &Response::bad_request("Headers too large"));
+        }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(10 * 1024 * 1024); // 10 MB max upload
+    let raw_content_len: Option<usize> = match headers.get("content-length") {
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                return write_response(
+                    &mut stream,
+                    &Response::bad_request("Invalid Content-Length header"),
+                );
+            }
+        },
+        None => None,
+    };
+    let content_len = raw_content_len.unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        return write_response(
+            &mut stream,
+            &Response::payload_too_large("Request body exceeds 10 MB limit"),
+        );
+    }
 
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
@@ -187,32 +253,7 @@ where
         })
     };
 
-    let reason = match resp.status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "Internal Server Error",
-    };
-
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n",
-        resp.status,
-        reason,
-        resp.content_type,
-        resp.body.len()
-    );
-    for (k, v) in &resp.headers {
-        head.push_str(&format!("{}: {}\r\n", k, v));
-    }
-    head.push_str("\r\n");
-
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&resp.body)?;
-    stream.flush()?;
-    Ok(())
+    write_response(&mut stream, &resp)
 }
 
 pub fn percent_decode(input: &str) -> String {
